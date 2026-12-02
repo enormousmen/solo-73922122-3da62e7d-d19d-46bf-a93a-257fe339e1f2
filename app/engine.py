@@ -32,6 +32,15 @@ NEXT = [1, 2, 0]           # 环内下游：Q0->Q1, Q1->Q2, Q2->Q0
 RING_NAMES = ["Q0", "Q1", "Q2"]
 EXT_NAME = "QX"
 
+# 环网日志（等待段 + 死锁/丢帧/恢复标记）对外窗口与内部保留条数
+RING_LOG_WINDOW = 150
+_RING_LOG_KEEP = 300
+# 等待段结束原因
+END_SPACE = "space"              # 下游出现空位，队首搬移
+END_DROP = "drop"                # 队首在死锁态被丢弃
+END_HEAD_CHANGE = "head_change"  # 队首换帧（防御性分支）
+END_RESET = "reset"              # 演练重置
+
 
 class EngineError(ValueError):
     """参数非法或当前状态不允许该操作。"""
@@ -77,6 +86,12 @@ class PfcEngine:
         self.queues: list[list[Frame]] = [[] for _ in range(RING_SIZE + 1)]
         self.frames: dict[str, Frame] = {}
         self.log: list[dict[str, Any]] = []
+        # 环网聚合视图：逐 tick 的 PFC 暂停按“同一队首连续等空位”合成等待段，
+        # 与死锁/丢帧/恢复标记共用最近 RING_LOG_WINDOW 条窗口；
+        # 正在等待的开放段单独保存，始终对外可见，不占窗口名额。
+        # 环外 QX 的收发事件既不切段，也不进入这两个结构。
+        self.ring_log: list[dict[str, Any]] = []
+        self._open_waits: dict[int, dict[str, Any]] = {}
         self._auto = 0
 
     # ------------------------------------------------------------------ #
@@ -90,6 +105,86 @@ class PfcEngine:
         # 日志只保留最近 300 条，避免长时间演练内存膨胀
         if len(self.log) > 300:
             del self.log[:-300]
+
+    # ------------------------------------------------------------------ #
+    # 环网等待段（把逐 tick 的 PFC 暂停按队列/队首聚合成段）
+    # ------------------------------------------------------------------ #
+    def _start_wait(self, qi: int, fid: str, tick: int) -> None:
+        """队首 fid 在 tick 第一次被背压，开一段等待。"""
+        self._open_waits[qi] = {
+            "type": "wait",
+            "queue": RING_NAMES[qi],
+            "queue_index": qi,
+            "head_fid": fid,
+            "start_tick": tick,
+            "last_tick": tick,
+            "ticks": 1,
+            "waiting": True,
+        }
+
+    def _extend_wait(self, qi: int, tick: int) -> None:
+        """同一队首在 tick 仍被背压，延续当前等待段。"""
+        seg = self._open_waits[qi]
+        seg["last_tick"] = tick
+        seg["ticks"] += 1
+
+    def _close_wait(self, qi: int, tick: int, reason: str) -> None:
+        """结束队列 qi 的开放等待段，落盘到环网日志窗口。
+
+        队首换帧或下游一有空位即结束原段；正在等待的段才放在开放区，
+        已结束的段与死锁/丢帧/恢复标记共用最近 RING_LOG_WINDOW 条。
+        """
+        seg = self._open_waits.pop(qi, None)
+        if seg is None:
+            return
+        seg["waiting"] = False
+        seg["end_tick"] = tick
+        seg["end_reason"] = reason
+        self.ring_log.append(seg)
+        if len(self.ring_log) > _RING_LOG_KEEP:
+            del self.ring_log[:-_RING_LOG_KEEP]
+
+    def _emit_ring_marker(self, tick: int, kind: str, message: str,
+                          fids: list[str] | None = None) -> None:
+        """环网关键标记（死锁/丢帧/恢复正常），与已结束等待段共用窗口。"""
+        entry: dict[str, Any] = {
+            "type": "marker", "tick": tick, "kind": kind, "message": message,
+        }
+        if fids is not None:
+            entry["fids"] = fids
+        self.ring_log.append(entry)
+        if len(self.ring_log) > _RING_LOG_KEEP:
+            del self.ring_log[:-_RING_LOG_KEEP]
+
+    def _sync_waits_after_step(self, blocked_qi: set[int], tick: int) -> None:
+        """单步推进后统一维护等待段，只认真实发生背压的 tick。
+
+        - 本 tick 队首实际被背压：同队首则延续，换了队首则结束旧段另起新段；
+        - 本 tick 未被背压（最后一跳交付或下游有空位搬移）：结束开放段，
+          即使下一 tick 又堵也会另起新段。
+        """
+        for qi in range(RING_SIZE):
+            head = self.queues[qi][0] if self.queues[qi] else None
+            open_seg = self._open_waits.get(qi)
+            if qi in blocked_qi:
+                # blocked 分支里队首帧必然留队，head 即被挡帧
+                fid = head.fid if head else ""
+                if open_seg is None:
+                    self._start_wait(qi, fid, tick)
+                elif open_seg["head_fid"] != fid:
+                    self._close_wait(qi, tick, END_HEAD_CHANGE)
+                    self._start_wait(qi, fid, tick)
+                else:
+                    self._extend_wait(qi, tick)
+            elif open_seg is not None:
+                # 本 tick 未被背压：开放段必须结束，下一 tick 再堵也另起新段。
+                # 原队首帧已不在原队列（下游有空位搬移、最后一跳交付）=> space；
+                # 原队首帧仍在队里但队首已换成别的帧（防御性情况）=> head_change。
+                old_head = next(
+                    (f for f in self.queues[qi] if f.fid == open_seg["head_fid"]),
+                    None)
+                reason = END_HEAD_CHANGE if old_head is not None else END_SPACE
+                self._close_wait(qi, tick, reason)
 
     def _head_blocked(self, qi: int, ring: list[list[Frame]]) -> bool:
         """快照视角下，环内队列 qi 的队首是否在等下游空位。"""
@@ -114,6 +209,9 @@ class PfcEngine:
             }
             self._emit(self.tick, "deadlock",
                        "三个队首均等待下游空位，环网死锁，PFC 暂停")
+            self._emit_ring_marker(
+                self.tick, "deadlock",
+                "三个队首均等待下游空位，环网死锁，PFC 暂停")
 
     # ------------------------------------------------------------------ #
     # 入队
@@ -196,6 +294,7 @@ class PfcEngine:
         moved: list[str] = []
         delivered: list[str] = []
         blocked: list[str] = []
+        blocked_qi: set[int] = set()
         # 已离开原队列位置的帧对象（搬移或交付），重建原队列时据此跳过，
         # 不能用 status 判定：搬移帧在新队列里仍是 queued。
         displaced: set[int] = set()
@@ -225,6 +324,7 @@ class PfcEngine:
             else:
                 # 背压：队首留队，整列 FIFO 等待
                 blocked.append(head.fid)
+                blocked_qi.add(qi)
 
         # 2) 未被处理的队首连同其余帧整体留在原队列（FIFO 保序），
         #    再把搬入帧追加到对应队尾。
@@ -234,6 +334,10 @@ class PfcEngine:
                     new_ring[qi].append(f)
 
         self.queues[:RING_SIZE] = new_ring
+
+        # 环网等待段只依据本 tick 实际被背压的队首维护；
+        # 放在环队列重建之后、环外 QX 处理之前：QX 收发既不切段也不入环网日志。
+        self._sync_waits_after_step(blocked_qi, tick)
 
         if moved:
             self._emit(tick, "forward",
@@ -272,6 +376,9 @@ class PfcEngine:
                 self.phase = NORMAL
                 self._emit(tick, "normal",
                            "解锁前存量帧已全部送完，恢复环内正常入队")
+                self._emit_ring_marker(
+                    tick, "normal",
+                    "解锁前存量帧已全部送完，恢复环内正常入队")
 
         return self.snapshot()
 
@@ -296,9 +403,15 @@ class PfcEngine:
         victim.note = f"tick {self.tick} 死锁解除：从 {RING_NAMES[qi]} 丢队首"
         self._pre_unlock.discard(victim.fid)
         self.phase = RECOVERING
+        # 丢帧使该队队首换帧：原等待段立即结束（原因 drop），不影响其余两队的段
+        self._close_wait(qi, self.tick, END_DROP)
         self._emit(self.tick, "drop",
                    f"丢弃 {RING_NAMES[qi]} 队首帧 {victim.fid}（仅丢一帧），"
                    "腾出一个空位并进入恢复期", [victim.fid])
+        self._emit_ring_marker(
+            self.tick, "drop",
+            f"丢弃 {RING_NAMES[qi]} 队首帧 {victim.fid}（仅丢一帧），"
+            "腾出一个空位并进入恢复期", [victim.fid])
         return self.snapshot()
 
     # ------------------------------------------------------------------ #
@@ -317,6 +430,9 @@ class PfcEngine:
         self.queues = [[] for _ in range(RING_SIZE + 1)]
         self.frames.clear()
         self.log.clear()
+        # 重置即丢弃全部等待段（含开放段）与环网窗口，新会话从空开始
+        self.ring_log.clear()
+        self._open_waits.clear()
         self._auto = 0
         self._emit(0, "reset", f"演练重置：四个队列容量均为 {self.capacity}")
         return self.snapshot()
@@ -384,5 +500,13 @@ class PfcEngine:
             "can_drop": self.phase == DEADLOCKED
                         and self._is_ring_deadlocked(self.queues),
             "ledger": [f.to_dict() for f in self.frames.values()],
-            "log": list(self.log[-150:]),
+            # 原逐事件日志：仍按原顺序返回最近 150 条（含 QX 收发等全部事件）
+            "log": list(self.log[-RING_LOG_WINDOW:]),
+            # 环网聚合视图：已结束等待段 + 死锁/丢帧/恢复标记，共用最近 150 条窗口；
+            # 正在等待的开放段始终单独可见，不占窗口名额，QX 事件一律不进入。
+            "ring_log": list(self.ring_log[-RING_LOG_WINDOW:]),
+            "waiting_segments": [
+                dict(self._open_waits[qi])
+                for qi in sorted(self._open_waits)
+            ],
         }

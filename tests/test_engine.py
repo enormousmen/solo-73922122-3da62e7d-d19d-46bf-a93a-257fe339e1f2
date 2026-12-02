@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.engine import (  # noqa: E402
     PfcEngine, EngineError, NORMAL, DEADLOCKED, RECOVERING, NEXT,
+    RING_LOG_WINDOW, END_SPACE, END_DROP,
 )
 
 
@@ -238,6 +239,167 @@ class TestFifoAndSimultaneous(unittest.TestCase):
         self.assertEqual(s["capacity"], 4)
         self.assertEqual(s["phase"], NORMAL)
         self.assertEqual(s["ledger"], [])
+
+
+class TestRingWaitLog(unittest.TestCase):
+    """环网等待段聚合视图（ring_log / waiting_segments）。"""
+
+    def _backpressure_setup(self, eng):
+        """cap=2：tick1 后 Q0 队首 A1 被 Q1 满员背压，补帧后 tick2 构成死锁。"""
+        H = 8
+        eng.inject_ring("B1", hops=H, qi=1)
+        eng.inject_ring("B2", hops=H, qi=1)
+        eng.inject_ring("A1", hops=H, qi=0)
+        eng.step()  # tick1：A1 实际被背压一次
+        eng.inject_ring("B3", hops=H, qi=1)
+        eng.inject_ring("C1", hops=H, qi=2)
+        eng.inject_ring("A2", hops=H, qi=0)
+        eng.step()  # tick2：三队首同时被挡，进入死锁
+
+    def test_open_segment_tracks_only_real_backpressure_ticks(self):
+        eng = PfcEngine(capacity=2)
+        self._backpressure_setup(eng)
+        s = eng.snapshot()
+        # Q0 段从 tick1 延续到 tick2，只计实际被背压的 2 个 tick
+        q0 = next(w for w in s["waiting_segments"] if w["queue"] == "Q0")
+        self.assertEqual(q0["head_fid"], "A1")
+        self.assertEqual((q0["start_tick"], q0["last_tick"]), (1, 2))
+        self.assertEqual(q0["ticks"], 2)
+        self.assertTrue(q0["waiting"])
+        # 另两段在 tick2 才开始
+        for name in ("Q1", "Q2"):
+            w = next(x for x in s["waiting_segments"] if x["queue"] == name)
+            self.assertEqual((w["start_tick"], w["last_tick"], w["ticks"]),
+                             (2, 2, 1))
+        # 死锁标记进入环网窗口
+        self.assertTrue(any(
+            e["type"] == "marker" and e["kind"] == "deadlock"
+            for e in s["ring_log"]))
+
+    def test_segment_continues_under_deadlock_and_always_visible(self):
+        eng = PfcEngine(capacity=2)
+        self._backpressure_setup(eng)
+        eng.step()  # tick3 死锁态冻结
+        eng.step()  # tick4
+        s = eng.snapshot()
+        q0 = next(w for w in s["waiting_segments"] if w["queue"] == "Q0")
+        self.assertEqual((q0["start_tick"], q0["last_tick"], q0["ticks"]),
+                         (1, 4, 4))
+        self.assertTrue(q0["waiting"])
+        # 开放段不在 ring_log 窗口里，只在 waiting_segments
+        self.assertFalse(any(e.get("queue") == "Q0" and e["type"] == "wait"
+                             for e in s["ring_log"]))
+
+    def test_space_closes_segment_and_reblock_starts_new_one(self):
+        eng = PfcEngine(capacity=3)
+        H = 8
+        eng.inject_ring("B1", hops=H, qi=1)
+        eng.inject_ring("B2", hops=H, qi=1)
+        eng.inject_ring("B3", hops=H, qi=1)  # Q1 满
+        eng.inject_ring("A1", hops=H, qi=0)
+        eng.step()  # tick1：A1 被挡，开放段开始
+        self.assertEqual(len(eng.snapshot()["waiting_segments"]), 1)
+        eng.step()  # tick2：Q1 队首搬去 Q2，腾出空位 => A1 搬入 Q1
+        s = eng.snapshot()
+        self.assertEqual(s["waiting_segments"], [])
+        closed = [e for e in s["ring_log"] if e["type"] == "wait"]
+        self.assertEqual(len(closed), 1)
+        seg = closed[0]
+        self.assertEqual((seg["queue"], seg["head_fid"]), ("Q0", "A1"))
+        self.assertEqual((seg["start_tick"], seg["end_tick"]), (1, 2))
+        self.assertEqual(seg["ticks"], 1)  # 只有 tick1 实际被背压
+        self.assertFalse(seg["waiting"])
+        self.assertEqual(seg["end_reason"], END_SPACE)
+        # 下一 tick 即使又堵，也必须另起新段，不允许接续旧段
+        # 让 A1（现在 Q1 队首）再次被满员的 Q2 挡住
+        eng.inject_ring("C2", hops=H, qi=2)
+        eng.inject_ring("C3", hops=H, qi=2)
+        eng.step()  # tick3
+        s = eng.snapshot()
+        open_q1 = [w for w in s["waiting_segments"] if w["queue"] == "Q1"]
+        self.assertEqual(len(open_q1), 1)
+        self.assertEqual(open_q1[0]["start_tick"], 3)
+        self.assertEqual(len([e for e in s["ring_log"]
+                              if e["type"] == "wait"]), 1)  # 旧段仍是那一条
+
+    def test_drop_closes_only_that_queue_segment(self):
+        eng = PfcEngine(capacity=2)
+        self._backpressure_setup(eng)
+        eng.drop_head(1)  # 丢 Q1 队首
+        s = eng.snapshot()
+        # Q1 段以 drop 结束并入窗口；Q0/Q2 段保持开放
+        q1_waits = [e for e in s["ring_log"]
+                    if e["type"] == "wait" and e["queue"] == "Q1"]
+        self.assertEqual(len(q1_waits), 1)
+        self.assertEqual(q1_waits[0]["end_reason"], END_DROP)
+        self.assertEqual({w["queue"] for w in s["waiting_segments"]},
+                         {"Q0", "Q2"})
+        self.assertTrue(any(
+            e["type"] == "marker" and e["kind"] == "drop"
+            for e in s["ring_log"]))
+
+    def test_normal_marker_after_full_recovery(self):
+        eng = PfcEngine(capacity=2)
+        eng.preset_deadlock()
+        eng.drop_head(0)
+        guard = 0
+        while eng.phase != "NORMAL" and guard < 100:
+            eng.step()
+            guard += 1
+        s = eng.snapshot()
+        self.assertEqual(s["phase"], NORMAL)
+        self.assertEqual(s["waiting_segments"], [])
+        self.assertTrue(any(
+            e["type"] == "marker" and e["kind"] == "normal"
+            for e in s["ring_log"]))
+
+    def test_qx_events_never_enter_ring_views(self):
+        eng = PfcEngine(capacity=2)
+        self._backpressure_setup(eng)  # 死锁，三段开放
+        for i in range(5):
+            self.assertTrue(eng.inject_external(f"X{i}")["accepted"])
+            eng.step()  # QX 每 tick 收发
+        s = eng.snapshot()
+        # 环网视图里找不到任何 QX/X 帧痕迹，且三个等待段未被 QX 切断
+        joined = str(s["ring_log"]) + str(s["waiting_segments"])
+        self.assertNotIn("QX", joined)
+        for fid in (f"X{i}" for i in range(5)):
+            self.assertNotIn(fid, joined)
+        self.assertEqual(len(s["waiting_segments"]), 3)
+        # 原逐事件日志仍完整保留 QX 记录
+        self.assertTrue(any(
+            e["kind"] == "deliver" and "X0" in e.get("message", "")
+            for e in s["log"]))
+
+    def test_ring_log_window_caps_at_150_but_open_segments_stay(self):
+        eng = PfcEngine(capacity=2)
+        for i in range(RING_LOG_WINDOW + 20):
+            eng._emit_ring_marker(i, "normal", f"m{i}")
+        s = eng.snapshot()
+        self.assertEqual(len(s["ring_log"]), RING_LOG_WINDOW)
+        self.assertEqual(s["ring_log"][0]["tick"], 20)
+        self.assertEqual(s["ring_log"][-1]["tick"], 169)
+        # 开放段不占窗口名额，无论窗口多满都始终可见
+        eng._start_wait(0, "Z9", 500)
+        s = eng.snapshot()
+        self.assertEqual(len(s["ring_log"]), RING_LOG_WINDOW)
+        self.assertEqual(len(s["waiting_segments"]), 1)
+        self.assertEqual(s["waiting_segments"][0]["head_fid"], "Z9")
+
+    def test_raw_log_unchanged_and_still_limited_to_150(self):
+        eng = PfcEngine(capacity=2)
+        self._backpressure_setup(eng)
+        s = eng.snapshot()
+        # 原 log 仍是逐事件字典，包含 pfc/inject 等全部事件类型
+        kinds = {e["kind"] for e in s["log"]}
+        self.assertIn("pfc", kinds)
+        self.assertIn("inject", kinds)
+        self.assertLessEqual(len(s["log"]), RING_LOG_WINDOW)
+        # 重置清空环网视图
+        eng.reset()
+        s = eng.snapshot()
+        self.assertEqual(s["ring_log"], [])
+        self.assertEqual(s["waiting_segments"], [])
 
 
 if __name__ == "__main__":

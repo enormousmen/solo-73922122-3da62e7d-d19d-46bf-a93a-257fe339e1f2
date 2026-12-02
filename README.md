@@ -23,19 +23,42 @@
   - 环外队列**照常收发**，不受环网状态影响；
   - 存量帧全部送完后自动回到正常态，环内恢复正常入队。
 
+### 环网等待日志（PFC 暂停按段聚合）
+
+长时间等空位时，逐 tick 的暂停日志会盖过死锁/丢帧/解锁记录，因此页面在逐事件
+日志之外另设“环网等待日志”：
+
+- **按队列 + 队首帧聚合**：同一队列的同一个队首连续等下游空位的多个 tick
+  合成一个等待段，显示队列、队首帧号、首末 tick、累计被背压 tick 数与是否还在等；
+- **只计真实背压 tick**：仅当该 tick 单步推进时队首实际走了背压分支才计入，
+  最后一跳直交、下游有空位搬移的 tick 不计；
+- **切段规则**：队首换帧，或下游一出现空位（队首搬移/交付），原段立即结束；
+  即使下一 tick 又堵住，也另起新段，不与旧段接续；
+- **开放段始终可见**：正在等待的段通过 `waiting_segments` 单独返回、页面置顶，
+  不占用窗口名额；
+- **150 条窗口**：已结束的等待段与**死锁、丢帧、恢复正常**三类标记共用最近
+  150 条 `ring_log` 窗口（内部保留 300 条防内存膨胀）；
+- **QX 透明**：环外 `QX` 的收发既不会切断任何等待段，也不进入 `ring_log`、
+  不占用 150 条名额；
+- **原日志不变**：原 `log` 字段仍按原顺序返回最近 150 条逐事件记录
+  （含 inject/pfc/forward/deliver/retry/deadlock/drop/recover/normal/reset/preset
+  全部事件，含 QX 收发）。
+
 ## 目录结构
 
 ```
 app/
-  engine.py            纯标准库核心引擎（队列/帧/状态机/事件日志）
+  engine.py            纯标准库核心引擎（队列/帧/状态机/事件日志/环网等待段聚合）
   web.py               Flask 路由与 JSON API（含线程锁、JSON 错误兜底）
   templates/index.html 演练页面（原生 HTML/CSS/JS，无外部前端依赖）
 tests/
-  test_engine.py       14 个引擎单元/场景测试（python -I 可离线跑）
+  test_engine.py       22 个引擎单元/场景测试（python -I 可离线跑）
   scenario_demo.py     端到端“边解锁边投帧”演练脚本，输出全过程
   http_smoke.py        Flask 测试客户端 7 用例 + 真实 gunicorn TCP 探测
+  ring_log_demo.py     环网等待日志 HTTP 端到端实测（QX 持续收发下的等待/解锁）
   demo_output.txt      scenario_demo 实测记录
   http_smoke_output.txt 冒烟实测记录
+  ring_log_demo_output.txt 环网等待日志实测记录
 requirements.txt       Flask 3.0.3 + gunicorn 22.0.0
 Dockerfile             python:3.11-slim，gunicorn 单 worker 多线程
 docker-compose.yml     一键启动，映射 8000 端口，带健康检查
@@ -52,6 +75,9 @@ docker compose up --build
 “等下游空位”→ 选择队列点**丢弃该队队首（仅一帧）**→ 不断投环内新帧并反复点
 **单步推进**，可看到新帧全部退回、存量帧逐帧送完，随后自动恢复正常入队；
 期间随时投环外帧验证其照常交付。表格“帧台账”显示每帧的排队/交付/丢弃/退回去向。
+“**环网等待日志**”卡片把同一队首连续等空位的 tick 合成段（帧号、首末 tick、
+是否还在等），正在等待的段置顶常显，已结束段与死锁/丢帧/恢复正常标记共用最近
+150 条窗口，QX 收发不切段也不占名额；原“事件日志”卡片仍是最近 150 条逐事件记录。
 
 ## API
 
@@ -67,44 +93,69 @@ docker compose up --build
 
 参数错误/非法时机统一返回 `400 {"ok": false, "error": ...}`。
 
+`GET /api/state`（以及各写操作返回的 `state`）在原有字段之外新增两个环网视图字段，
+原 `log` 字段语义与条数限制保持不变：
+
+| 字段 | 内容 |
+|---|---|
+| `log` | 原逐事件日志，按原顺序的最近 150 条（含 QX 收发等全部事件），不变 |
+| `ring_log` | 环网聚合窗口（最近 150 条）：已结束等待段（`type:"wait"`，含队列/队首帧号/首末 tick/背压 tick 数/结束原因）+ 死锁/丢帧/恢复正常标记（`type:"marker"`）；QX 事件不进入 |
+| `waiting_segments` | 正在等待的开放段列表，始终可见、不占 150 条窗口名额，字段同等待段且 `waiting:true` |
+
 ## 实测结果（本仓库内实跑）
 
-1. **引擎单元测试**：`python3 -I -m unittest discover -s tests` → **14/14 通过**。
-   覆盖多跳转发、最后一跳直交、背压 FIFO 保序、快照同步（无同 tick 连锁）、
-   死锁判定、仅死锁可丢帧且只丢一帧、恢复期拒收/排空、环外全程不受影响、
-   重复编号与重置。
+1. **引擎单元测试**：`python3 -I -m unittest discover -s tests` → **22/22 通过**
+   （原 14 个 + 新增环网等待日志 8 个）。新增用例覆盖：开放段只计实际背压 tick、
+   死锁冻结时段落连续延续且始终可见、下游有空位即结束（`space`）、再堵另起新段、
+   丢帧只结束该队列段（`drop`）、恢复正常标记、QX 事件永不进入环网视图、
+   150 条窗口上限且开放段不占名额、原 `log` 不变、reset 清空。
 2. **边解锁边投帧端到端演练**（`tests/scenario_demo.py`，容量 3）：
-   - 预置 9 帧死锁 → 丢 Q1 队首 1 帧 → 恢复期每个 tick 都向三个队列轮流投新帧；
-   - 恢复期共尝试 **60 个环内新帧，全部退回、0 个插队**；
-   - 解锁前收下的 **8 个存量帧全部交付**（另 1 个为被丢帧），tick 22 自动恢复正常；
-   - 恢复后新帧 `R1` 正常入队转发；全程 21 个环外帧照常交付。
-3. **HTTP/WSGI 冒烟**（`tests/http_smoke.py`）：Flask 测试客户端 **7/7 通过**，
-   另起真实 gunicorn 进程做 TCP 短连接探测，预置死锁→丢帧→恢复期退回→环外收发
-   关键路径全部通过。
-4. 前端 JS 通过 `node --check` 语法校验；`docker-compose.yml` 通过 YAML 解析，
-   Dockerfile/compose 配置经人工核对（见余项第 1 条）。
+   预置 9 帧死锁 → 丢队首 1 帧 → 恢复期逐 tick 投新帧全部退回、0 插队；
+   解锁前 8 个存量帧全部交付后自动恢复正常；全程环外帧照常交付（实测记录见
+   `tests/demo_output.txt`）。
+3. **环网等待日志 HTTP 端到端实测**（`tests/ring_log_demo.py`，对真实 gunicorn
+   服务打 JSON API，记录见 `tests/ring_log_demo_output.txt`）：**21 项断言全过**，
+   含 QX 连续 4+ tick 持续收发时等待段不被切断（Q0 段 tick1→tick6 连续计数 6 个
+   实际背压 tick）、丢 Q1 队首仅 Q1 段以 `drop` 结束而 Q0/Q2 段保持开放、
+   恢复正常标记落窗口、QX 不占 150 条名额、原 `log` 仍逐事件含 QX 交付记录。
+4. **HTTP/WSGI 冒烟**（`tests/http_smoke.py`）：Flask 测试客户端 **7/7 通过**，
+   真实 gunicorn（与 Dockerfile 同启动命令：1 worker + 8 threads）TCP 短连接探测通过。
+5. 前端内联 JS 通过 `node --check` 语法校验（含服务端 Jinja 渲染后的产物）；
+   `docker-compose.yml` 做了结构级核对（环境无 pyyaml，未做完整 YAML 解析）。
 
 ## 实现要点与设计取舍
 
 - 引擎与 Web 解耦：`engine.py` 只用标准库，可在无 Flask/无网络环境用
   `python -I` 直接测试，核心正确性不依赖框架。
 - 单 tick 同时推进：先复制快照，队首按快照判定交付/搬移/背压，再用对象身份
-  集合区分“已离开原位”的帧来重建队列，保证 FIFO 且不会重复入列
-  （该 bug 在首轮测试中被测出并修复，见提交历史）。
+  集合区分“已离开原位”的帧来重建队列，保证 FIFO 且不会重复入列。
 - 存量帧识别：死锁发生时快照当时环上所有帧编号为“解锁前帧”，
   交付/丢弃时从集合移除；恢复期结束条件就是该集合清空，
   从机制上保证新帧无法插队。
+- **等待段以 `(队列, 队首帧 fid)` 为身份**：在 `step()` 环队列重建之后统一
+  同步（`_sync_waits_after_step`），输入只有本 tick 真实进入背压分支的队列集合
+  `blocked_qi`，因此“只计单步实际被背压的 tick”由构造保证；未被背压即收盘，
+  下一 tick 再堵走的是 `_start_wait` 新段而非延续。结束原因区分 `space`
+  （原队首帧已离开本队列：搬移或最后一跳交付）、`drop`（死锁丢帧）、
+  `head_change`（防御性：原队首帧仍在队中但队首易帧）。
+- **开放段与窗口分离**：开放段存 `_open_waits` 并经 `waiting_segments` 始终返回，
+  收盘后才追加进 `ring_log` 的 150 条窗口（内部保留 300 条），故开放段天然不占
+  窗口名额；标记只收录需求指定的死锁/丢帧/恢复正常三类，retry/inject/forward/
+  QX 交付等仍只在原 `log`，窗口不被高频事件稀释。
 - 状态保存在进程内存：gunicorn 固定 **1 个 worker + 多线程**，
   所有引擎操作经同一把 `RLock` 串行化；因此不能水平扩容多实例（演练工具无需）。
 
 ## 余项 / 已知限制
 
 1. **本沙箱环境没有 Docker 守护进程**，未能实际执行
-   `docker compose up --build`；已用等价的本地 venv + gunicorn
-   （同 Dockerfile 的启动命令、同 WSGI 应用）完成真实 TCP 探测，
-   Dockerfile 与 compose 文件仅做了 YAML/语法级核对，首次在有 Docker 的
-   机器上启动时建议先跑一次 `docker compose config` 确认。
-2. 演练状态为单进程内存态，重启容器即重置；未做持久化（按演练工具定位有意为之）。
-3. 页面无鉴权、无多会话隔离：同一时刻只支持一个演练会话（多标签页会共享同一状态）。
-4. 沙箱限制无法向测试残留的 gunicorn 进程发信号，本机留有若干探测进程，
-   不影响项目代码；在普通环境下冒烟脚本会自动清理子进程。
+   `docker compose up --build`；已用等价方式实测：通过 `get-pip.py` 在用户目录
+   安装与 `requirements.txt` 同版本的 Flask 3.0.3 / gunicorn 22.0.0，以
+   Dockerfile 完全相同的命令
+   （`gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 8 --timeout 60 app.web:app`）
+   启动真实 TCP 服务并跑通 `ring_log_demo.py` 与 HTTP 冒烟。首次在有 Docker 的
+   机器上启动时建议先 `docker compose config` 再 `docker compose up --build`，
+   浏览器打开 http://localhost:8000 即可按页面“环网等待日志”卡片复现演示。
+2. 沙箱禁止向（同名用户的）残留 gunicorn 探测进程发送信号，本机留有若干探测
+   进程（端口 8000/60883），不影响项目代码；普通环境下冒烟脚本会自动清理子进程。
+3. 演练状态为单进程内存态，重启容器即重置；未做持久化（按演练工具定位有意为之）。
+4. 页面无鉴权、无多会话隔离：同一时刻只支持一个演练会话（多标签页会共享同一状态）。

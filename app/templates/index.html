@@ -75,6 +75,21 @@
   .k-deliver { color: var(--ok); } .k-forward { color: var(--accent); }
   .k-pfc { color: var(--warn); } .k-deadlock, .k-drop { color: var(--bad); }
   .k-retry { color: var(--warn); } .k-recover, .k-normal { color: var(--recover); }
+  #ringlog { max-height: 300px; overflow-y: auto; font-size: 12.5px; }
+  .ringline { padding: 4px 0; border-bottom: 1px solid rgba(51,65,85,.5); }
+  .ringline .t { color: var(--muted); margin-right: 6px; }
+  .ringline.wait { color: var(--warn); }
+  .ringline.wait.open { color: #fde68a; font-weight: 700; }
+  .ringline.marker.deadlock, .ringline.marker.drop { color: var(--bad); }
+  .ringline.marker.normal { color: var(--recover); }
+  .badge {
+    display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11px;
+    border: 1px solid var(--line); margin-right: 6px; white-space: nowrap;
+  }
+  .badge.open { border-color: var(--warn); color: var(--warn); }
+  .badge.ended { border-color: var(--muted); color: var(--muted); }
+  .badge.m-deadlock, .badge.m-drop { border-color: var(--bad); color: var(--bad); }
+  .badge.m-normal { border-color: var(--recover); color: var(--recover); }
   #toast {
     position: fixed; top: 14px; right: 14px; max-width: 360px; z-index: 99;
   }
@@ -150,7 +165,17 @@
   </div>
 
   <div class="card full">
-    <h2>事件日志</h2>
+    <h2>环网等待日志（同一队首连续等空位按段合并）</h2>
+    <div class="hint" style="margin-top:0;margin-bottom:8px">
+      每段显示队列、队首帧号、首末 tick、累计被背压 tick 数与当前状态；
+      正在等待的段始终置顶可见且不占窗口名额。已结束等待段与死锁/丢帧/恢复正常标记
+      共用最近 150 条窗口；<code>QX</code> 收发不会切段，也不占用该窗口。
+    </div>
+    <div id="ringlog"></div>
+  </div>
+
+  <div class="card full">
+    <h2>事件日志（逐事件，最近 150 条）</h2>
     <div id="log"></div>
   </div>
 </div>
@@ -198,6 +223,52 @@ function emptySlots(n) {
   for (let i = 0; i < n; i++)
     html += '<div class="empty-slot">空位</div>';
   return html;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+const END_REASON_TEXT = {
+  space: "下游出现空位，段结束",
+  drop: "队首被丢弃，段结束",
+  head_change: "队首换帧，段结束"
+};
+const MARKER_TEXT = {deadlock: "死锁", drop: "丢帧", normal: "恢复正常"};
+
+function waitLine(w, open) {
+  const range = open
+    ? `tick ${w.start_tick} 起，已等到 tick ${w.last_tick}`
+    : `tick ${w.start_tick} – ${w.end_tick}`;
+  const badge = open
+    ? '<span class="badge open">正在等待</span>'
+    : '<span class="badge ended">已结束</span>';
+  const tail = open ? "" :
+    `｜<span class="meta">${escapeHtml(END_REASON_TEXT[w.end_reason] || w.end_reason)}</span>`;
+  return `<div class="ringline wait${open ? " open" : ""}">
+    <span class="t">帧 tick ${open ? w.last_tick : w.end_tick}</span>${badge}
+    <b>${escapeHtml(w.queue)}</b> 队首帧 <b>${escapeHtml(w.head_fid)}</b>
+    等待下游空位：${range}，累计被背压 <b>${w.ticks}</b> 个 tick${tail}</div>`;
+}
+
+function markerLine(m) {
+  return `<div class="ringline marker ${escapeHtml(m.kind)}">
+    <span class="t">t${m.tick}</span><span class="badge m-${escapeHtml(m.kind)}">
+    ${escapeHtml(MARKER_TEXT[m.kind] || m.kind)}</span>
+    ${escapeHtml(m.message)}</div>`;
+}
+
+function renderRingLog() {
+  // 开放中的等待段始终可见（置顶），不占 150 条窗口；
+  // 窗口内为已结束等待段 + 死锁/丢帧/恢复正常标记，按时间倒序展示最新在前。
+  const open = (state.waiting_segments || []).map(w => waitLine(w, true));
+  const windowLines = (state.ring_log || []).slice().reverse().map(e =>
+    e.type === "wait" ? waitLine(e, false) : markerLine(e));
+  const html = open.join("") + windowLines.join("");
+  document.getElementById("ringlog").innerHTML = html ||
+    '<div class="hint">暂无环网等待记录。</div>';
 }
 
 function render() {
@@ -258,6 +329,8 @@ function render() {
     .slice().reverse().map(e =>
       `<div class="logline"><span class="t">t${e.tick}</span>
        <span class="k-${e.kind}">${e.message}</span></div>`).join("");
+
+  renderRingLog();
 }
 
 document.getElementById("btn-step").onclick = () => api("/api/step", {});

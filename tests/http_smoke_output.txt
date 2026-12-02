@@ -7,7 +7,7 @@ test_param_validation (__main__.SmokeTest.test_param_validation) ... ok
 test_unlock_while_injecting_over_http (__main__.SmokeTest.test_unlock_while_injecting_over_http) ... ok
 
 ----------------------------------------------------------------------
-Ran 7 tests in 0.336s
+Ran 7 tests in 0.350s
 
 OK
 
